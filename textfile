@@ -1,0 +1,66 @@
+Context: repo idfmcp-service-board (IDFMCP-190, OSB broker, AWS CDK Python).
+The CodeBuild runner lives in the CI/CD account 340752798947. Dev account is
+544341920388, staging/prod account is 763054202357, region eu-central-1.
+Stack names: idfmcp-service-board-dev, idfmcp-service-board-staging, and
+idfmcp-service-board for prod (no suffix). Do not change any Lambda logic,
+table keys, API paths or resource names. Read each file before you edit it,
+show me a diff per file, and keep existing comments.
+
+TASK 1 - .github/workflows/cdk-pipeline.yml
+a) on.push.branches must be [main] only (pull_request to main stays: build-dev only).
+b) In the top-level env add:
+   STACK: ${{ inputs.environment == 'prod' && 'idfmcp-service-board' || format('idfmcp-service-board-{0}', inputs.environment) }}
+   TARGET_ROLE_NAME: "<deploy-role-name>"   # leave this placeholder, add a TODO comment:
+   # same role the deploy-cdk action in vw-grip/idfmcp-cicd assumes; needs
+   # dynamodb:PutItem on idfmcp-targets-<env> and KMS use of the data key.
+   If STACK already exists, keep it.
+c) In build-env, publish-env, deploy-env, seed-env replace every
+   idfmcp-service-board-${{ inputs.environment }} with ${{ env.STACK }}
+   (template-file, assets-file, stack-name, test -s check, step summary).
+   Keep the artifact name cdk-service-board-${{ inputs.environment }}.
+d) Add a reusable step "Assume the <dev|prod> account role" (bash, aws sts assume-role
+   with arn:aws:iam::<account>:role/${{ env.TARGET_ROLE_NAME }}, session name
+   "<job>-${{ github.run_id }}", parse with jq, ::add-mask:: all three values,
+   write AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN to $GITHUB_ENV).
+   Insert it after "Init" in: integration-dev (dev account), seed-env (prod account)
+   and the new seed-dev job.
+e) Add a new job seed-dev directly after integration-dev:
+   needs: deploy-dev
+   if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+   same runs-on as the other jobs, timeout-minutes: 15, environment: dev
+   steps: Checkout (persist-credentials: false), Init (vw-grip/idfmcp-cicd init,
+   python-version ${{ env.PYTHON_VERSION }}), assume dev role,
+   "poetry run python scripts/seed_targets.py dev", then a "Record deployment"
+   step writing branch, commit, env dev, stack, account, region to $GITHUB_STEP_SUMMARY.
+f) Update the header/section comments: a merge to main builds, publishes, deploys
+   and seeds dev; staging/prod are manual (workflow_dispatch) and deploy to the
+   prod account.
+g) Validate the YAML (python -c "import yaml; yaml.safe_load(open(...))").
+
+TASK 2 - alarm email subscription in code (optional field)
+a) infrastructure/config.py: add optional field alarm_email: str | None = None
+   to ServiceBoardConfig and read it from config/<env>.json (missing key = None).
+b) infrastructure/service_board_stack.py: after the alarm SNS topic is created,
+   if config.alarm_email: alarm_topic.add_subscription(
+   sns_subscriptions.EmailSubscription(config.alarm_email))
+   (import aws_cdk.aws_sns_subscriptions as sns_subscriptions).
+c) config/dev.json: add "alarm_email": "" and a note in README that it must be a
+   team mailbox and the subscription must be confirmed from the inbox. Treat an
+   empty string as None. Do not add it to staging.json/prod.json.
+d) tests/unit/test_stack.py: add a test that with alarm_email set the template has
+   one AWS::SNS::Subscription with Protocol "email", and without it has none.
+
+TASK 3 - README.md
+Update the CI/CD section: list the jobs (build-dev, publish-dev, deploy-dev,
+integration-dev [needs repo variable RUN_INTEGRATION_TESTS=true], seed-dev,
+and the manual build-env/publish-env/deploy-env/seed-env), when each runs,
+TARGET_ROLE_NAME, how to run staging/prod via "Run workflow", and that the
+targets table is seeded from config/targets.<env>.json (seed only writes, never deletes).
+Also note: alarm emails need cloudwatch.amazonaws.com in the foundation data-key
+policy (owned by the foundation stack, not this repo).
+
+After the changes run and show me the output of:
+poetry run ruff check .
+poetry run ruff format --check .
+poetry run pytest tests/unit -q
+poetry run python scripts/build_lambda.py && poetry run cdk synth -c environment=dev --quiet
