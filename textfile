@@ -1,1 +1,71 @@
+- The targets table (the catalog) is seeded by the stack itself during `cdk deploy`,
+  from `config/targets.<env>.json`. Values still containing `<placeholders>` fail at synth.
+  Changing a plan in the file and merging updates its row; removing a plan does not delete it.
+  `scripts/seed_targets.py <env>` is kept for manual seeding from CloudShell.
+
+
+stack.py:
+
+from aws_cdk import custom_resources as cr
+
+
+
+def _to_dynamo(value):
+    """Python value -> DynamoDB attribute, for the targets seed custom resource."""
+    if isinstance(value, bool):          # bool before int: True is also an int
+        return {"BOOL": value}
+    if isinstance(value, (int, float)):
+        return {"N": str(value)}
+    if isinstance(value, str):
+        return {"S": value}
+    if isinstance(value, list):
+        return {"L": [_to_dynamo(item) for item in value]}
+    if isinstance(value, dict):
+        return {"M": {key: _to_dynamo(item) for key, item in value.items()}}
+    raise TypeError(f"unsupported type in targets file: {type(value).__name__}")
+
+
+        # 190: seed the catalog from config/targets.<env>.json during the deploy.
+        # Runs again only when a plan in the file changes; never deletes rows.
+        targets_file = Path(__file__).resolve().parent.parent / "config" / f"targets.{config.environment}.json"
+        plans = json.loads(targets_file.read_text(encoding="utf-8")) if targets_file.exists() else []
+        for plan in plans:
+            placeholders = [key for key, value in plan.items() if "<" in json.dumps(value)]
+            if placeholders:
+                raise ValueError(
+                    f"targets.{config.environment}.json: plan {plan.get('plan_name')} "
+                    f"still has placeholders in {placeholders}"
+                )
+            put_plan = cr.AwsSdkCall(
+                service="DynamoDB",
+                action="putItem",
+                parameters={
+                    "TableName": tables["targets"].table_name,
+                    "Item": {key: _to_dynamo(value) for key, value in plan.items()},
+                },
+                physical_resource_id=cr.PhysicalResourceId.of(f"seed-{plan['plan_id']}"),
+            )
+            seed = cr.AwsCustomResource(
+                self, f"SeedPlan{plan['plan_id'][:8]}",
+                on_create=put_plan,
+                on_update=put_plan,
+                policy=cr.AwsCustomResourcePolicy.from_statements([
+                    iam.PolicyStatement(actions=["dynamodb:PutItem"], resources=[tables["targets"].table_arn]),
+                ]),
+                vpc=platform.vpc,
+                install_latest_aws_sdk=False,
+            )
+            platform.data_key.grant_encrypt_decrypt(seed.grant_principal)
+
+test_stack.py:
+
+
+def test_targets_are_seeded_during_deploy(template):           # catalog seed
+    from pathlib import Path
+    plans = json.loads((Path(__file__).resolve().parents[2] / "config" / "targets.dev.json").read_text())
+    seeds = template.find_resources("Custom::AWS")
+    assert len(seeds) == len(plans)
+    create = json.dumps(next(iter(seeds.values()))["Properties"]["Create"])
+    assert "putItem" in create and "idfmcp-targets-dev" in create
+
 
