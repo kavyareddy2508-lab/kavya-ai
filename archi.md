@@ -1,241 +1,240 @@
-# Platform email sender (Amazon SES) – deployment and operations
+# Platform email sender (Amazon SES) – design and construct
 
 | | |
 |---|---|
 | **Jira** | IDFMCP-191 (originally IDFMCP-137) – Set up SES for platform emails (verified domain and production access) |
 | **Parent feature** | DARC-54 – End-User Onboarding and Self-Service Access |
-| **Repository** | `idfmcp-platform` (PR #2) |
-| **Construct** | `SesIdentityConstruct` from `idfmcp-commons` **0.3.2** – design in `idfmcp-commons/docs/ses-platform-email.md` |
-| **Region** | `eu-central-1` |
-| **Status** | Deployed; domain verified; production access granted (prod account) |
+| **Repository** | `idfmcp-commons` |
+| **Artifact** | `idfmcp-commons[cdk]` **0.3.2** (PR #55) |
+| **Code** | `src/idfmcp_commons/constructs/foundation/ses.py`, `stack.py`, `platform.py` |
+| **Deployed by** | `idfmcp-platform` (see `docs/ses-platform-email.md` in that repository) |
+| **Status** | Implemented, released, verified in dev and prod |
 
 ---
 
 ## 1. Summary
 
-This repository enables the platform email sender in the Layer 1 foundation of each
-environment. The construct and its design live in `idfmcp-commons`; this repository owns
-the **per-environment configuration**, the **deployment**, and the **manual operational
-steps** that cannot be expressed in CloudFormation: publishing DNS records and requesting
-SES production access.
+The IDF MCP platform needs a single, trusted way to send transactional email to Volkswagen
+recipients, starting with the signed approval link of the OSB approval flow (IDFMCP-145) and
+PAT rotation reminders for the portal. This repository provides that capability as a
+reusable CDK construct, `SesIdentityConstruct`, which is wired into the account
+`FoundationStack`. The foundation publishes the sender and identity ARN to Parameter Store
+so that every service sends through the same authenticated identity without owning any SES
+infrastructure itself.
 
-## 2. Deployment topology
+## 2. Scope
+
+**In scope**
+
+- SES domain identity with DKIM, custom MAIL FROM and a DMARC record definition
+- Configuration set with reputation metrics, bounce/complaint suppression and mandatory TLS
+- Exposure of every DNS record as a stack output (DNS is published outside CDK)
+- Foundation integration and the SSM contract consumed by services
+
+**Out of scope**
+
+- Writing DNS records (owned by the zone owner, see platform documentation)
+- Leaving the SES sandbox (account-level request, see platform documentation)
+- Composing and sending business emails (consumers, e.g. IDFMCP-145)
+- Inbound email / reply handling
+
+## 3. Architecture
 
 ```mermaid
-flowchart TB
-    subgraph DEV["Account 544341920388 – dev"]
-        F1["idfmcp-foundation-dev<br/>no-reply@notifications.idfmcp-dev.vwapps.run"]
+flowchart LR
+    subgraph Service account["Workload account (per environment)"]
+        subgraph Foundation["FoundationStack (Layer 1)"]
+            ID["SES domain identity<br/>Easy DKIM RSA-2048<br/>MAIL FROM mail.&lt;domain&gt;"]
+            CS["Configuration set<br/>TLS REQUIRE · reputation metrics<br/>suppress bounces + complaints"]
+            SSM[("SSM Parameter Store<br/>/&lt;prefix&gt;/&lt;env&gt;/notifications/sender<br/>/&lt;prefix&gt;/&lt;env&gt;/notifications/identity-arn")]
+            OUT["Stack outputs<br/>DKIM ×3 · MAIL FROM MX/SPF · DMARC"]
+            ID -- default set --> CS
+            ID --> SSM
+            ID --> OUT
+        end
+        SVC["Consuming service<br/>(e.g. approval service IDFMCP-145)"]
+        CW["CloudWatch<br/>SES metrics"]
     end
-    subgraph SP["Account 763054202357 – staging + prod"]
-        F2["idfmcp-foundation-staging<br/>&lt;staging sender&gt;"]
-        F3["idfmcp-foundation<br/>no-reply@notifications.idfmcp.vwapps.run"]
-    end
-    Z1[("Public zone<br/>notifications.idfmcp-dev.vwapps.run")]
-    Z3[("Public zone<br/>notifications.idfmcp.vwapps.run")]
-    F1 -. DKIM / MAIL FROM / DMARC .-> Z1
-    F3 -. DKIM / MAIL FROM / DMARC .-> Z3
+    DNS["Public hosted zone<br/>(published manually)"]
+    MX["Recipient mail server<br/>(VW Exchange)"]
+
+    OUT -. copied by operator .-> DNS
+    SVC -- reads sender / ARN --> SSM
+    SVC -- sesv2:SendEmail --> ID
+    CS --> CW
+    ID -- TLS, DKIM-signed --> MX
+    MX -- DKIM / SPF / DMARC lookup --> DNS
 ```
 
-| Environment | Account | Foundation stack | Sender | Sending domain |
-|---|---|---|---|---|
-| dev | 544341920388 | `idfmcp-foundation-dev` | `no-reply@notifications.idfmcp-dev.vwapps.run` | `notifications.idfmcp-dev.vwapps.run` |
-| staging | 763054202357 | `idfmcp-foundation-staging` | `<from staging.json>` | `<from staging.json>` |
-| prod | 763054202357 | `idfmcp-foundation` | `no-reply@notifications.idfmcp.vwapps.run` | `notifications.idfmcp.vwapps.run` |
+**Flow**
 
-- Staging and prod share one account: SES production access and the account suppression list are
-  shared; identities and configuration sets are separate (environment-suffixed names).
-- Confirm stack names with `cdk ls -c environment=<env>`.
+1. The foundation creates the identity and its configuration set and publishes the SSM contract.
+2. An operator publishes the six DNS records from the stack outputs in the **public** zone; SES
+   verifies DKIM and MAIL FROM over public DNS.
+3. A service reads the sender from SSM and calls `SendEmail`; the identity's default
+   configuration set is applied automatically.
+4. SES signs the message (DKIM), sends it with envelope sender `mail.<domain>` over TLS; the
+   recipient server validates DKIM, SPF and DMARC against public DNS.
 
-## 3. Configuration
+## 4. Architecture decisions
 
-Per environment in `config/environments/<environment>.json`:
+| # | Decision | Alternatives considered | Rationale |
+|---|---|---|---|
+| D1 | **Domain identity** as the primary mode | Single email identity | Any address in the domain can send; DKIM signs with our own domain; SPF aligns through custom MAIL FROM, so DMARC passes at VW. An email identity signs with `amazonses.com` and fails DMARC alignment for domains with strict policies. |
+| D2 | **Public DNS** for all SES records | Private (intranet) hosted zone | SES and every recipient server resolve DKIM/SPF/DMARC over public DNS. AWS: *"You can't verify a domain if the DNS records can't be resolved over public DNS."* The records expose no service – only public keys and policy text. |
+| D3 | **CDK does not write DNS**; records are stack outputs | `Identity.publicHostedZone(zone)` with automatic records | Decouples the construct from zone ownership; works whether the zone is in the account, another account or managed by a DNS team. Trade-off: one manual step per environment, and recreating the identity rotates DKIM tokens. |
+| D4 | **Custom MAIL FROM `mail.<domain>`** by default | amazonses.com MAIL FROM; reuse `gw` | Gives SPF alignment for DMARC. `gw` is the gateway host and already carries a record, so an MX cannot coexist there. `BehaviorOnMxFailure=USE_DEFAULT_VALUE` keeps sending if the MX is missing. |
+| D5 | **One configuration set, set as the identity default** | Callers pass a set per request | Every message gets the same tracking, suppression and TLS policy even if a caller forgets it. |
+| D6 | **TLS policy `REQUIRE`** | `OPTIONAL` (default) | Notifications carry signed links and user context; delivery over plaintext is not acceptable. VW mail servers support TLS, so there is no deliverability cost. |
+| D7 | **DMARC `p=none`** initially | `quarantine` / `reject` | Monitoring mode while the sender is new; tightening is a follow-up once aggregate reports show clean alignment. |
+| D8 | **SES** as the sending service | JSM mailbox; VW SMTP relay; Microsoft Graph | JSM can only send ticket-bound notifications and its domain cannot be verified in SES (DMARC would fail). Graph/SMTP need tenant consent, stored credentials and have low sending limits. SES is native, IAM-controlled and scales. |
+| D9 | **SSM contract** for consumers | CloudFormation exports / cross-stack references | Services stay decoupled from the foundation's lifecycle and never import another stack's outputs. |
 
-```json
-"notification_sender": "no-reply@<sending-domain>",
-"notification_domain": "<sending-domain>"
+## 5. Construct API
+
+### `SesIdentityProps`
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `sender` | `str` | required | From address, e.g. `no-reply@<domain>` |
+| `configuration_set_name` | `str` | required | Name of the configuration set |
+| `domain` | `str \| None` | `None` | Public domain to verify. `None` → email identity for `sender`. Empty string rejected. |
+| `mail_from_subdomain` | `str \| None` | `"mail"` | MAIL FROM label (`mail.<domain>`); `None` keeps the amazonses.com default |
+| `dmarc_policy` | `str` | `"v=DMARC1; p=none"` | DMARC TXT value for `_dmarc.<domain>` |
+
+### `SesIdentityConstruct` attributes
+
+`sender`, `configuration_set`, `identity`, `identity_arn`, `mail_from_domain`, `dkim_records`
+
+### Resources
+
+| Resource | Key properties |
+|---|---|
+| `AWS::SES::ConfigurationSet` | `ReputationOptions.ReputationMetricsEnabled=true`, `SuppressionOptions` = BOUNCE, COMPLAINT, `DeliveryOptions.TlsPolicy=REQUIRE` |
+| `AWS::SES::EmailIdentity` | Domain mode: `DkimSigningAttributes.NextSigningKeyLength=RSA_2048_BIT`, `DkimAttributes.SigningEnabled=true`, `MailFromAttributes` (`mail.<domain>`, `USE_DEFAULT_VALUE`), default configuration set |
+
+No `AWS::Route53::RecordSet` is created.
+
+### Stack outputs (domain mode)
+
+| Output | Record |
+|---|---|
+| `DkimRecord1` – `DkimRecord3` | `<token>._domainkey.<domain>` CNAME `<token>.dkim.amazonses.com` |
+| `MailFromMxRecord` | `mail.<domain>` MX `10 feedback-smtp.<region>.amazonses.com` |
+| `MailFromSpfRecord` | `mail.<domain>` TXT `"v=spf1 include:amazonses.com ~all"` |
+| `DmarcRecord` | `_dmarc.<domain>` TXT `"v=DMARC1; p=none"` |
+
+### Validation (fails at synth time)
+
+| Rule | Error |
+|---|---|
+| `sender` is an email address | `sender is not an email address` |
+| `configuration_set_name` not empty | `configuration_set_name must not be empty` |
+| `domain` not an empty string | `domain must not be empty` |
+| `sender` inside `domain` | `... is not in domain ...` |
+| `mail_from_subdomain` is a lowercase DNS label | `mail_from_subdomain is not a DNS label` |
+| `dmarc_policy` starts with `v=DMARC1` | `dmarc_policy must start with v=DMARC1` |
+
+## 6. Foundation contract
+
+| Item | Value |
+|---|---|
+| `FoundationProps` inputs | `notification_sender`, `notification_domain` (only these two are exposed) |
+| Behaviour | Sender set → `SesIdentityConstruct` created with construct defaults (MAIL FROM `mail`, DMARC `p=none`). Domain without sender → synthesis fails. Neither → no SES resources. |
+| SSM | `/<prefix>/<environment>/notifications/sender`, `/<prefix>/<environment>/notifications/identity-arn` |
+| `Platform` accessors | `Platform.notification_sender`, `Platform.notification_identity_arn` |
+
+## 7. Consumer guide
+
+A service that sends email:
+
+1. Reads the sender from `Platform.notification_sender` (CDK) or the SSM parameter (runtime).
+2. Grants its execution role send permission on the identity – least privilege, pinned to the sender:
+
+```python
+from aws_cdk import aws_iam as iam
+
+role.add_to_policy(iam.PolicyStatement(
+    actions=["ses:SendEmail", "ses:SendRawEmail"],
+    resources=[platform.notification_identity_arn],
+    conditions={"StringEquals": {"ses:FromAddress": platform.notification_sender}},
+))
 ```
 
-Rules enforced by `platform_app/settings.py` (`EnvironmentSettings`):
+3. Calls `sesv2:SendEmail` without a configuration set name – the identity default applies. If a
+   caller names the set explicitly and IAM denies it, also allow the `configuration-set/<name>` ARN.
+4. Never logs signed links or message bodies; uses the SES `MessageId` for correlation.
 
-| Rule | Result |
+## 8. Security
+
+| Concern | Control |
 |---|---|
-| Sender unset | No SES resources in that foundation |
-| Domain set without sender | Rejected at load time |
-| Sender not inside the domain | Rejected at load time |
+| Spoofing of the sender domain | DKIM (RSA-2048) + SPF via MAIL FROM + DMARC |
+| Interception in transit | Configuration set TLS policy `REQUIRE` |
+| Unauthorised sending | IAM only; recommended `ses:FromAddress` condition; no SMTP credentials are created |
+| Secrets | None – the construct creates no keys or passwords; DNS records are public by design |
+| Reputation abuse | Account suppression list for bounces and complaints; reputation metrics in CloudWatch |
+| Information exposure via DNS | Records contain only public keys and policy; no internal hostnames |
 
-MAIL FROM (`mail.<domain>`) and DMARC (`p=none`) come from the commons defaults and are not
-configured here.
+## 9. Reliability and failure modes
 
-## 4. Code changes (PR #2)
-
-| File | Change |
-|---|---|
-| `config/environments/dev.json`, `staging.json`, `prod.json` | `notification_sender`, `notification_domain` per environment; `notification_sender_todo` removed |
-| `platform_app/settings.py` | Fields loaded and validated; docstrings describe the public domain identity |
-| `app.py` | Passes both settings into `FoundationProps` |
-| `pyproject.toml`, `poetry.lock` | `idfmcp-commons` (CDK and Lambda) pinned to `0.3.2` |
-| `tests/test_app.py` | One parametrized test: each foundation has its domain identity, MAIL FROM, configuration set and both SSM parameters; invalid placeholder-override test removed |
-| `tests/test_settings.py` | Every environment sends from its own domain |
-| `tests/test_broker_app.py` | Counts only broker Lambdas/versions (`EXPECTED_HANDLERS`), because commons 0.3.2 adds `ServiceLogSettings` helper Lambdas |
-| `README.md` | SES section for all environments |
-
-## 5. Deployment runbook
-
-### 5.1 First deployment of an environment
-
-1. **Pre-checks**
-   - The sending domain has a **public** hosted zone that resolves from the internet:
-     ```bash
-     curl -s "https://dns.google/resolve?name=<sending-domain>&type=NS"
-     ```
-     Expect `"Status":0` and `awsdns` name servers. A private zone of the same name may exist
-     (split-horizon); it must **not** be used for SES records.
-   - No console-created SES identity exists for the domain (otherwise CloudFormation fails with
-     *already exists*). Delete it if present.
-2. **Deploy the foundation**
-   - dev: automatic on push to `main`
-   - staging / prod: `CDK pipeline` workflow (`workflow_dispatch`, choose the environment)
-   - locally: `cdk diff -c environment=<env>` then `cdk deploy -c environment=<env>`
-3. **Publish DNS** – CloudFormation → foundation stack → *Outputs*; create in the **public** zone:
-
-   | Output | Type | Name (relative to zone) | Value |
-   |---|---|---|---|
-   | `DkimRecord1-3` | CNAME | `<token>._domainkey` | `<token>.dkim.amazonses.com` |
-   | `MailFromMxRecord` | MX | `mail` | `10 feedback-smtp.eu-central-1.amazonses.com` |
-   | `MailFromSpfRecord` | TXT | `mail` | `"v=spf1 include:amazonses.com ~all"` |
-   | `DmarcRecord` | TXT | `_dmarc` | `"v=DMARC1; p=none"` |
-
-   CloudFormation ignores records it did not create, so later deployments do not remove them.
-4. **Verify** – SES → Identities: domain **Verified**, DKIM **Successful**, MAIL FROM **Successful**
-   (usually minutes, at most 72 h).
-5. **Production access** – see section 6 (once per account).
-6. **Smoke test** – section 7.
-
-### 5.2 Subsequent deployments
-
-No manual step, unless the identity is **replaced** (changed construct ID or domain). A replaced
-identity gets new DKIM tokens: republish the CNAMEs from the new outputs and delete the old ones.
-
-### 5.3 Changing the sender or domain
-
-| Change | Impact |
-|---|---|
-| Different local part (e.g. `notifications@` → `no-reply@`) in the same domain | Config change only; SSM updated on deploy; consumers pick it up on next read |
-| Different domain | New identity → new DNS records → re-verification; plan a window |
-
-## 6. SES production access
-
-Requested once per account in `eu-central-1` (SES → Account dashboard → *Request production
-access*):
-
-| Field | Value |
-|---|---|
-| Mail type | Transactional |
-| Use case | Approval notifications and PAT rotation reminders to authenticated VW employees; low volume (< 500/day); no marketing; recipients from the corporate identity provider; bounces/complaints suppressed via configuration set and account suppression list; rates monitored in CloudWatch |
-
-| Account | Status | Quota |
+| Failure | Effect | Mitigation |
 |---|---|---|
-| 763054202357 (staging + prod) | **Granted** | 50,000 emails / 24 h, 14 emails / s |
-| 544341920388 (dev) | `<sandbox / granted – fill in>` | `<quota>` |
+| DKIM records not published / wrong zone | Identity stays *Pending*, fails after 72 h; nothing can be sent | Publish outputs in the **public** zone; verify with a public resolver |
+| MAIL FROM MX missing | Mail still sent with amazonses.com MAIL FROM; SPF not aligned | `USE_DEFAULT_VALUE`; publish `MailFromMxRecord` / `MailFromSpfRecord` |
+| Account in sandbox | Only verified recipients; 200 mails/day | Production access per account and region |
+| Recipient bounces / complaints | Address added to suppression list; further sends dropped | Expected; monitor rates, investigate spikes |
+| High bounce/complaint rate | SES may place the account under review or pause sending | Reputation metrics + alarms (follow-up) |
+| Identity recreated (e.g. logical ID change) | New DKIM tokens; old CNAMEs invalid | Keep construct IDs stable; republish records after any replacement |
+| Recipient server without TLS | Message not delivered (`REQUIRE`) | Acceptable by design for VW recipients |
 
-In the sandbox, recipients must be verified identities and the quota is 200 emails / 24 h.
+## 10. Observability
 
-## 7. Verification and evidence
+- SES sending statistics (sends, deliveries, bounces, complaints, rejects) per region.
+- Reputation metrics on the configuration set (`Reputation.BounceRate`, `Reputation.ComplaintRate`).
+- Recommended follow-up: CloudWatch alarms on bounce rate > 5 % and complaint rate > 0.1 %, and an
+  event destination (SNS or EventBridge) for bounce/complaint/reject events.
 
-| Check | Method | Result |
-|---|---|---|
-| Synthesis and unit tests | `poetry run pytest` | Passed |
-| Identity verified | SES console → Identities | Verified, DKIM + MAIL FROM successful (dev, prod) |
-| Simulator scenarios | Send test email: success / bounce / complaint | Accepted; events visible in SES statistics |
-| Delivery to a verified mailbox | Custom recipient (dev) | Delivered |
-| Delivery to an **unverified** VW recipient | Prod account after production access | Delivered ("Production Sandbox Exit – Test Email") |
-| Service-style send through the shared configuration | `ssm-ses.sh` (below) | Delivered ("AC4 test – Approval Service") |
-| Authentication | Outlook → File → Properties → Internet headers | `dkim=pass`, `spf=pass`, `dmarc=pass` |
+## 11. Testing
 
-Service-style send (reads the SSM contract exactly as a consumer would):
+File: `tests/infrastructure/test_foundation_constructs.py`
+
+| Test | Verifies |
+|---|---|
+| `test_a_configured_domain_verifies_the_domain_through_the_foundation` | Foundation creates one domain identity (DKIM 2048, MAIL FROM), no Route 53 records, three DKIM outputs, both SSM parameters |
+| `test_a_domain_identity_signs_with_2048_bit_dkim_and_exposes_its_records` | Identity attributes and **exact** values of the MX, SPF and DMARC outputs |
+| `test_a_domain_identity_without_mail_from_outputs_only_dkim_and_dmarc` | `mail_from_subdomain=None` removes MAIL FROM; DKIM and DMARC still output |
+| `test_an_email_identity_needs_no_domain` | Email mode: email identity, no outputs |
+| `test_the_configuration_set_suppresses_bounces_and_complaints` | Configuration set options |
+| `test_a_sender_ses_could_never_verify_is_refused` | All validation rules |
+
+Exact string equality is used for DNS values (no substring assertions), which also satisfies CodeQL
+rule `py/incomplete-url-substring-sanitization`.
+
+Quality gates (CI and local):
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-REGION="eu-central-1"
-ENV="dev"
-RECIPIENT="<recipient>"
-
-SENDER=$(aws ssm get-parameter --region "$REGION" \
-  --name "/idfmcp/${ENV}/notifications/sender" --query Parameter.Value --output text)
-IDENTITY_ARN=$(aws ssm get-parameter --region "$REGION" \
-  --name "/idfmcp/${ENV}/notifications/identity-arn" --query Parameter.Value --output text)
-
-aws sesv2 send-email --region "$REGION" \
-  --from-email-address "$SENDER" \
-  --from-email-address-identity-arn "$IDENTITY_ARN" \
-  --destination "ToAddresses=${RECIPIENT}" \
-  --content "{\"Simple\":{\"Subject\":{\"Data\":\"AC4 test - Approval Service\"},\"Body\":{\"Text\":{\"Data\":\"This email verifies that the Approval Service can send email using the shared SES configuration in the ${ENV} environment.\"}}}}"
-```
-
-## 8. Operations runbook
-
-| Situation | Action |
-|---|---|
-| Identity shows *Pending* / *Failed* | Check the CNAMEs in the **public** zone with a public resolver; compare tokens with the current stack outputs |
-| MAIL FROM *Failed* | Check the MX and TXT on `mail.<domain>`; sending continues with the default MAIL FROM meanwhile |
-| Mail accepted but not received | SES statistics: *Delivery* → recipient-side filtering (check Junk / Microsoft 365 quarantine, request allow-listing); *Bounce* → inspect bounce reason; *Reject* → content or suppression |
-| Recipient on suppression list | SES → Suppression list; remove only after the underlying cause is fixed |
-| Bounce or complaint rate rising | Identify the sending service and recipients; SES reviews accounts above ~5 % bounce / ~0.1 % complaint |
-| Account placed under review / sending paused | Respond in the AWS support case; pause the offending sender |
-| Recipient question "who receives these emails?" | No fixed recipient: each notification goes to the person responsible for the request (capability owner for approvals, token owner for PAT reminders), resolved by the consuming service |
-
-## 9. Security
-
-- Sending is controlled by IAM only; no SMTP credentials exist.
-- Consumers should restrict `ses:SendEmail` to the identity ARN with an `ses:FromAddress` condition.
-- TLS is mandatory for delivery (configuration set policy `REQUIRE`).
-- Published DNS records contain only public keys and policy text; they expose no internal service.
-- Recipient addresses are personal data: services must not log message bodies or signed links.
-
-## 10. Acceptance criteria traceability
-
-| AC | Evidence | Status |
-|---|---|---|
-| SES construct in idfmcp-commons | `SesIdentityConstruct`, commons 0.3.2, PR #55 | Done |
-| A verified sending domain or identity exists for dev and prod | Domain identities verified with DKIM and MAIL FROM | Done |
-| SES is out of the sandbox and can send to real VW recipients | Production access granted (763054202357); delivery to an unverified VW recipient | Done |
-| The approval service (IDFMCP-145) and the portal (IDFMCP-142) can send an email through the shared configuration | Shared configuration published via SSM / `Platform`; service-style send delivered | Capability proven; integration in IDFMCP-145 |
-
-## 11. Risks and follow-ups
-
-| Item | Type | Owner / ticket |
-|---|---|---|
-| Wire the approval email into the approval service | Follow-up | IDFMCP-145 |
-| PAT rotation reminders (portal) | Follow-up | New ticket (IDFMCP-142 closed) |
-| Dev production access status | Open | Platform team |
-| Alarms on bounce / complaint rate and an event destination | Improvement | Commons backlog |
-| DMARC `p=none` → `quarantine` after monitoring | Improvement | Platform team |
-| Manual DNS step can be forgotten for a new environment | Risk | Runbook section 5.1; consider automating when the zone is in-account |
-| Shared account for staging and prod shares reputation and suppression list | Risk | Accepted; separate accounts would isolate reputation |
-
-## 12. Local development
-
-The project resolves packages from two CodeArtifact domains; authenticate both before
-`poetry lock` / `poetry install`:
-
-```bash
-# idfmcp-commons
-export POETRY_HTTP_BASIC_IDFMCP_ARTIFACT_USERNAME=aws
-export POETRY_HTTP_BASIC_IDFMCP_ARTIFACT_PASSWORD="$(aws codeartifact get-authorization-token \
-  --domain idfmcp-python-domain --domain-owner 340752798947 --region eu-central-1 \
-  --query authorizationToken --output text)"
-
-# vws-cdk
-export POETRY_HTTP_BASIC_VWG_COMMUNITY_USERNAME=aws
-export POETRY_HTTP_BASIC_VWG_COMMUNITY_PASSWORD="$(aws codeartifact get-authorization-token \
-  --domain vwg-community --domain-owner 565220512126 --region eu-west-1 \
-  --query authorizationToken --output text)"
-
-poetry lock
-poetry install
+poetry install --all-extras
 poetry run ruff check .
-poetry run mypy platform_app
-poetry run pytest -q
-cdk synth -c environment=dev
+poetry run autopep8 --recursive --diff --exit-code src examples scripts tests
+poetry run mypy
+poetry run pytest
+git diff --check
 ```
+
+## 12. Versioning and migration
+
+**0.3.2** – domain identities set a custom MAIL FROM `mail.<domain>` by default and output the MX
+and SPF records. After upgrading, publish `MailFromMxRecord` and `MailFromSpfRecord` in the public
+zone. Until they exist, SES uses the amazonses.com MAIL FROM, so sending keeps working (without SPF
+alignment).
+
+## 13. Open items
+
+| Item | Owner / ticket |
+|---|---|
+| Send the signed approval link from the approval service | IDFMCP-145 |
+| PAT rotation reminders from the portal | New ticket (IDFMCP-142 is closed) |
+| `Platform.grant_send_email(role)` helper to standardise the IAM grant | Commons backlog |
+| Event destination + CloudWatch alarms for bounces/complaints | Commons backlog |
+| Tighten DMARC to `quarantine` after monitoring | Platform team |
